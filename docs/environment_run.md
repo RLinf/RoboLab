@@ -175,6 +175,24 @@ grasp-and-place test with both 720p RGB-D observations. The bundled
 `RubiksCubeAndBananaTask` replay reached the native success condition at step
 648 with both configurations.
 
+### RPent DROID cameras
+
+When RPent opens a DROID scene with `create_env(..., policy="rpent")`,
+the left shoulder and wrist cameras render at 768 × 432. Both provide RGB
+and image-plane depth to the RPent worker. The mirrored third-person sensor
+and its `viewport_cam` observation group are disabled before scene creation.
+Camera poses, focal lengths and apertures come from the original DROID rig.
+
+The default RPent visual observation has a 768-pixel long edge. SAM3 receives
+the native RGB image, and mask back-projection uses the matching native depth
+and camera intrinsics. At 768 × 432 each view has 36% of the pixels of a
+1280 × 720 capture. Restart the simulator workers to load these camera settings.
+The single-worker PhysX preset above can be used together with them.
+
+On the same A100 grasp-and-place workload, the sampled per-worker peak was
+7.32 GiB with the original three cameras, 7.06 GiB with two 720p cameras and
+6.56 GiB with two 432p cameras. SAM3 ran in a separate process.
+
 ## Initial Condition Randomization
 
 To randomize object poses between episodes:

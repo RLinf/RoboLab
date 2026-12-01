@@ -11,6 +11,7 @@ termination checking.
 import json
 import logging
 import os
+from copy import deepcopy
 
 import carb
 import gymnasium as gym
@@ -31,6 +32,23 @@ logger = logging.getLogger(__name__)
 # carb value. "realtime" is IsaacLab's default; we leave it unset so behavior
 # is unchanged and only override the carb setting for the path tracer.
 _RENDERER_TO_RTX_MODE = {"realtime": "RaytracedLighting", "pathtracing": "PathTracing"}
+
+
+def _configure_policy_cameras(cfg: ManagerBasedEnvCfg, policy: str | None) -> ManagerBasedEnvCfg:
+    """Render the two RPent DROID observations at their delivered resolution."""
+    cameras = ("over_shoulder_left_camera", "wrist_cam")
+    if policy != "rpent" or any(getattr(cfg.scene, name, None) is None for name in cameras):
+        return cfg
+
+    # A caller can reuse the resolved configuration for a different policy.
+    cfg = deepcopy(cfg)
+    if getattr(cfg.scene, "egocentric_mirrored_camera", None) is not None:
+        cfg.scene.egocentric_mirrored_camera = None
+        cfg.observations.viewport_cam = None
+    for name in cameras:
+        camera = getattr(cfg.scene, name)
+        camera.width, camera.height = 768, 432
+    return cfg
 
 
 def _apply_render_settings(env_cfg: ManagerBasedEnvCfg, renderer: str, rendering_mode: str | None) -> None:
@@ -166,6 +184,7 @@ def create_env(scene: str | ManagerBasedEnvCfg,
                 lookat=lookat,
             )
 
+            env_cfg = _configure_policy_cameras(env_cfg, policy)
             env_cfg._instruction_variants = env_cfg.instruction
             env_cfg.instruction = select_instruction_fields(env_cfg.instruction, instruction_type)
 
@@ -197,7 +216,7 @@ def create_env(scene: str | ManagerBasedEnvCfg,
         omni.usd.get_context().new_stage()
         # reset the rtx sensors carb setting to False
         carb.settings.get_settings().set_bool("/isaaclab/render/rtx_sensors", False)
-        env_cfg = scene
+        env_cfg = _configure_policy_cameras(scene, policy)
 
         env_cfg._instruction_variants = env_cfg.instruction
         env_cfg.instruction = select_instruction_fields(env_cfg.instruction, instruction_type)
