@@ -157,6 +157,24 @@ python policies/pi0_family/run.py --headless --num_envs 10 --num-runs 2
 
 **Multi-env episode handling:** With `num_envs > 1`, each environment runs an independent episode. The built-in `run_eval.py` handles per-env termination, video recording, and result logging automatically. If you are writing a custom evaluation loop, see `robolab/eval/episode.py` for the multi-env episode runner pattern (`from robolab.eval import run_episode`), which manages per-env video writers, independent termination tracking, and batched policy inference.
 
+### PhysX memory for a single GPU environment
+
+Set `ROBOLAB_PHYSX_PROFILE=single-worker-v1` in the simulator worker's environment
+before launching it. `parse_env_cfg` applies this preset when the resolved scene
+contains one environment on CUDA. Unset the variable to use the task's original
+capacities. The preset also applies when RPent opens a single RoboLab episode.
+
+The preset sets the initial GPU heap to 64 MiB, the found/lost aggregate pair
+and rigid contact capacities to 1,048,576 entries each, the temporary buffer
+to 16 MiB and the collision stack to 64 MiB. PhysX can grow its heap. Use
+representative contacts and episode resets when measuring the worker's peak.
+
+On an A100 80 GB with Isaac Sim 5.0, the RPent worker for `FruitsOnPlate3Task`
+(seed 2) went from 10.49 GiB to 7.32 GiB peak process memory in a 242-step
+grasp-and-place test with both 720p RGB-D observations. The bundled
+`RubiksCubeAndBananaTask` replay reached the native success condition at step
+648 with both configurations.
+
 ## Initial Condition Randomization
 
 To randomize object poses between episodes:

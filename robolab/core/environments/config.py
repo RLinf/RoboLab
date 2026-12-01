@@ -12,6 +12,7 @@ This module provides functions for:
 """
 
 import logging
+import os
 from typing import Any, Type
 
 import gymnasium as gym
@@ -431,6 +432,19 @@ def parse_env_cfg(
     if num_envs is not None:
         cfg.scene.num_envs = num_envs
         cfg.num_envs = num_envs
+
+    if (
+        os.environ.get("ROBOLAB_PHYSX_PROFILE") == "single-worker-v1"
+        and cfg.scene.num_envs == 1
+        and str(cfg.sim.device).startswith("cuda")
+    ):
+        # Apply after resolving num_envs so a batched run keeps its configured capacities.
+        physx = cfg.sim.physx
+        physx.gpu_heap_capacity = 64 << 20
+        physx.gpu_found_lost_aggregate_pairs_capacity = 1 << 20
+        physx.gpu_max_rigid_contact_count = 1 << 20
+        physx.gpu_temp_buffer_capacity = 16 << 20
+        physx.gpu_collision_stack_size = 64 << 20
 
     return cfg
 
