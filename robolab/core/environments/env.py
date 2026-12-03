@@ -15,6 +15,8 @@ import logging
 import torch
 from isaaclab.envs import ManagerBasedRLEnv
 
+from robolab.core.logging.memory import EnvironmentMemoryLog
+from robolab.core.logging.physx import PhysxCapacityLog
 from robolab.core.logging.recorder_manager import RobolabRecorderManager
 from robolab.core.world.world_state import get_world
 
@@ -32,12 +34,37 @@ class RobolabEnv(ManagerBasedRLEnv):
     """
 
     def __init__(self, cfg, **kwargs):
-        super().__init__(cfg, **kwargs)
+        self._render_on_visual_request = getattr(cfg, "render_on_visual_request", False)
+        self._last_visual_step: int | None = None
+        self._memory_log = EnvironmentMemoryLog.from_config(cfg.sim.device)
+        if self._memory_log is not None:
+            self._memory_log.snapshot(
+                "before_env_init", seed=cfg.seed, env_count=cfg.scene.num_envs,
+                task_config=type(cfg).__name__,
+            )
+        self._physx_log = PhysxCapacityLog.start(cfg)
+        try:
+            super().__init__(cfg, **kwargs)
+        except BaseException:
+            if self._physx_log is not None:
+                self._physx_log.close()
+                self._physx_log = None
+            raise
         self._frozen_envs = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._pre_step_frozen = self._frozen_envs.clone()  # snapshot before each step()
         self._env_results: dict[int, bool] = {}      # env_id -> True (success) / False (truncated)
         self._env_term_step: dict[int, int] = {}      # env_id -> episode step when terminated
         self._has_stepped = False                     # tracks whether step() has been called
+        if self._memory_log is not None:
+            physics = self.cfg.sim.physx
+            self._memory_log.snapshot(
+                "after_env_init",
+                physx_config_bytes={
+                    name: getattr(physics, name)
+                    for name in ("gpu_heap_capacity", "gpu_temp_buffer_capacity", "gpu_collision_stack_size")
+                    if hasattr(physics, name)
+                },
+            )
 
     def load_managers(self):
         """Load managers; replace upstream RecorderManager with the streaming-
@@ -62,6 +89,16 @@ class RobolabEnv(ManagerBasedRLEnv):
 
         self.recorder_manager = RobolabRecorderManager(self.cfg.recorders, self)
 
+    def reset(self, *args, **kwargs):
+        if self._memory_log is not None:
+            self._memory_log.snapshot("before_reset")
+        observation = super().reset(*args, **kwargs)
+        if self._memory_log is not None:
+            self._memory_log.snapshot("after_reset")
+        if self._physx_log is not None:
+            self._physx_log.report("reset")
+        return observation
+
     def step(self, action):
         """Step the environment. Zero out actions for frozen (terminated) envs."""
         self._has_stepped = True
@@ -70,7 +107,38 @@ class RobolabEnv(ManagerBasedRLEnv):
         if self._frozen_envs.any():
             action = action.clone()
             action[self._frozen_envs] = 0.0
-        return super().step(action)
+        if self._render_on_visual_request:
+            # Isaac Lab checks step % render_interval inside its physics loop.
+            # Put the next periodic render beyond this action's last substep.
+            interval = self.cfg.sim.render_interval
+            self.cfg.sim.render_interval = self._sim_step_counter + self.cfg.decimation + 1
+            try:
+                result = super().step(action)
+            finally:
+                self.cfg.sim.render_interval = interval
+        else:
+            result = super().step(action)
+        if self._memory_log is not None:
+            self._memory_log.step()
+        return result
+
+    def render_visual_observation(self) -> None:
+        """Refresh the camera render products once per requested physics state."""
+        if self._render_on_visual_request and self._last_visual_step != self._sim_step_counter:
+            self.sim.render()
+            self._last_visual_step = self._sim_step_counter
+
+    def close(self):
+        physx_log = getattr(self, "_physx_log", None)
+        if physx_log is not None:
+            self._physx_log = None
+            physx_log.close()
+        memory_log = getattr(self, "_memory_log", None)
+        if memory_log is None or getattr(self, "_is_closed", True):
+            return super().close()
+        memory_log.snapshot("before_close")
+        super().close()
+        memory_log.snapshot("after_close")
 
     def _reset_idx(self, env_ids):
         """Override to freeze terminated envs instead of resetting them.
@@ -82,6 +150,8 @@ class RobolabEnv(ManagerBasedRLEnv):
         3. Export its recording data
         4. Skip the actual reset (env holds its final state)
         """
+        # A reset may move objects without advancing the physics step counter.
+        self._last_visual_step = None
         if not self._has_stepped:
             # Initial reset — let all envs reset normally
             super()._reset_idx(env_ids)

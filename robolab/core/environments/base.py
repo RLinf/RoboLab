@@ -171,6 +171,7 @@ class RobolabDefaultEnvCfg(ManagerBasedRLEnvCfg):
     curriculum = None
     recorders = None
     rerender_on_reset: bool = True
+    render_on_visual_request: bool = False
     seed: int | None = 0
     subtasks: list[dict[str, dict]] | None = None
     # Set from the robot cfg's mandatory ee_recorder_bodies label (HDF5 channel

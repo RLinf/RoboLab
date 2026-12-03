@@ -373,6 +373,15 @@ def generate_env_cfg_from_task(task_file_path: str,
 # Environment Configuration Parsing
 # ============================================================================
 
+def apply_single_scene_physx(physx):
+    """PhysX capacities validated for one RoboLab workspace per solver scene."""
+    physx.gpu_heap_capacity = 64 << 20
+    physx.gpu_found_lost_aggregate_pairs_capacity = 1 << 20
+    physx.gpu_max_rigid_contact_count = 1 << 20
+    physx.gpu_temp_buffer_capacity = 16 << 20
+    physx.gpu_collision_stack_size = 64 << 20
+
+
 def parse_env_cfg(
     task_name: str,
     device: str = "cuda:0",
@@ -439,12 +448,7 @@ def parse_env_cfg(
         and str(cfg.sim.device).startswith("cuda")
     ):
         # Apply after resolving num_envs so a batched run keeps its configured capacities.
-        physx = cfg.sim.physx
-        physx.gpu_heap_capacity = 64 << 20
-        physx.gpu_found_lost_aggregate_pairs_capacity = 1 << 20
-        physx.gpu_max_rigid_contact_count = 1 << 20
-        physx.gpu_temp_buffer_capacity = 16 << 20
-        physx.gpu_collision_stack_size = 64 << 20
+        apply_single_scene_physx(cfg.sim.physx)
 
     return cfg
 

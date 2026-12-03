@@ -48,6 +48,11 @@ def _configure_policy_cameras(cfg: ManagerBasedEnvCfg, policy: str | None) -> Ma
     for name in cameras:
         camera = getattr(cfg.scene, name)
         camera.width, camera.height = 768, 432
+    if getattr(cfg, "render_on_visual_request", False):
+        # RPent reads RGB-D directly from the sensors after requesting a frame.
+        cfg.observations.image_obs = None
+        cfg.scene.lazy_sensor_update = True
+        cfg.rerender_on_reset = False
     return cfg
 
 

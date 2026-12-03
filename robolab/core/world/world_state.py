@@ -90,6 +90,9 @@ def get_world(env: ManagerBasedRLEnv=None):
     if isinstance(env, WorldState):
         return env
 
+    if isinstance(getattr(env, "world", None), WorldState):
+        return env.world
+
     if _global_world is None or _global_world.env != env:
         _global_world = WorldState(env)
     return _global_world
@@ -394,10 +397,10 @@ class WorldState:
             idx = min(env_id, len(body.prims) - 1)
             return body.prims[idx]
         prim_path = body.cfg.prim_path
-        env_id_str = "env_" + str(env_id)
+        env_path = self.env.scene.env_prim_paths[env_id] + "/"
         prims = sim_utils.find_matching_prims(prim_path)
         for prim in prims:
-            if env_id_str in str(prim.GetPath()):
+            if str(prim.GetPath()).startswith(env_path):
                 return prim
         raise ValueError(f"[WorldState] Prim at path '{prim_path}' not found in scene")
 
