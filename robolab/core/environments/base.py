@@ -171,6 +171,7 @@ class RobolabDefaultEnvCfg(ManagerBasedRLEnvCfg):
     curriculum = None
     recorders = None
     rerender_on_reset: bool = True
+    render_on_visual_request: bool = False
     seed: int | None = 0
     subtasks: list[dict[str, dict]] | None = None
     # Task.object_groups and Task.fixed_objects, read by the initial-pose randomization event.

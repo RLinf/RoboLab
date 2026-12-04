@@ -99,12 +99,17 @@ class SubtaskStateMachine:
                 print(f"[SubtaskStateMachine] Advancing to next subtask {self.current_subtask_index}, total subtasks: {len(self.subtasks)}")
             self._initialize_state_machine()
 
-    def step(self, env_events: list[tuple[str, StatusCode]] | None = None) -> tuple[bool, str, StatusCode, list[tuple[str, StatusCode]]]:
+    def step(
+        self,
+        env_events: list[tuple[str, StatusCode]] | None = None,
+        batch_cache: dict[int, tuple[list[bool], str, str]] | None = None,
+    ) -> tuple[bool, str, StatusCode, list[tuple[str, StatusCode]]]:
         """
         Step the state machine.
 
         Args:
             env_events: Pre-computed events for this env from the shared EventTracker.
+            batch_cache: Optional per-step precomputed batched condition results.
 
         Returns:
             Tuple of (all_sequential_complete: bool, info: str, status_code: StatusCode, all_status_codes: list)
@@ -121,7 +126,10 @@ class SubtaskStateMachine:
         # Step the current state machine
         assert self.conditionals_state_machine is not None, "State machine should exist"
 
-        complete, info, status_code, all_status_codes = self.conditionals_state_machine.step(env_events=env_events)
+        complete, info, status_code, all_status_codes = self.conditionals_state_machine.step(
+            env_events=env_events,
+            batch_cache=batch_cache,
+        )
 
 
         if complete and not self.is_complete():

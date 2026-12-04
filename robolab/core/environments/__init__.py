@@ -53,6 +53,16 @@ from robolab.core.environments.factory import (
     print_env_table,
 )
 
+# Multi-task shared-scene utilities
+from robolab.core.environments.multi_task import (
+    allocate_task_slots,
+    build_multi_task_env_cfg,
+    extract_scene_usd_path,
+    multi_task_success,
+    multi_task_time_out,
+    validate_same_scene_tasks,
+)
+
 # Runtime utilities
 from robolab.core.environments.runtime import (
     check_scene_valid,
@@ -83,6 +93,13 @@ __all__ = [
     "generate_env_cfg_from_task",
     "parse_env_cfg",
     "print_env_cfg",
+    # Multi-task shared-scene utilities
+    "allocate_task_slots",
+    "build_multi_task_env_cfg",
+    "extract_scene_usd_path",
+    "multi_task_success",
+    "multi_task_time_out",
+    "validate_same_scene_tasks",
     # Runtime utilities
     "create_env",
     "end_episode",

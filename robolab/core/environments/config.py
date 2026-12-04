@@ -12,6 +12,7 @@ This module provides functions for:
 """
 
 import logging
+import os
 from typing import Any, Type
 
 import gymnasium as gym
@@ -374,6 +375,39 @@ def generate_env_cfg_from_task(task_file_path: str,
 # Environment Configuration Parsing
 # ============================================================================
 
+def apply_single_scene_physx(physx) -> None:
+    """PhysX capacities validated for one RoboLab workspace per solver scene."""
+    physx.gpu_heap_capacity = 64 << 20
+    physx.gpu_found_lost_aggregate_pairs_capacity = 1 << 20
+    physx.gpu_max_rigid_contact_count = 1 << 20
+    physx.gpu_temp_buffer_capacity = 16 << 20
+    physx.gpu_collision_stack_size = 64 << 20
+    if hasattr(physx, "gpu_max_soft_body_contacts"):
+        physx.gpu_max_soft_body_contacts = 1024
+    if hasattr(physx, "gpu_max_particle_contacts"):
+        physx.gpu_max_particle_contacts = 1024
+
+
+def apply_scaled_physx(physx, num_envs: int) -> None:
+    """Scale rigid-body PhysX GPU buffer capacities cleanly by ``num_envs``."""
+    scale = max(1, (int(num_envs) + 3) // 4)
+    physx.gpu_heap_capacity = min(1 << 30, (64 << 20) * scale)
+    physx.gpu_collision_stack_size = min(1 << 30, (64 << 20) * scale)
+    physx.gpu_temp_buffer_capacity = min(256 << 20, (16 << 20) * scale)
+    physx.gpu_max_rigid_contact_count = min(8 << 20, (1 << 20) * scale)
+    physx.gpu_found_lost_aggregate_pairs_capacity = min(32 << 20, (1 << 20) * scale)
+    if hasattr(physx, "gpu_max_rigid_patch_count"):
+        physx.gpu_max_rigid_patch_count = min(163840, 40960 * scale)
+    if hasattr(physx, "gpu_found_lost_pairs_capacity"):
+        physx.gpu_found_lost_pairs_capacity = min(2 << 20, (256 << 10) * scale)
+    if hasattr(physx, "gpu_total_aggregate_pairs_capacity"):
+        physx.gpu_total_aggregate_pairs_capacity = min(2 << 20, (256 << 10) * scale)
+    if hasattr(physx, "gpu_max_soft_body_contacts"):
+        physx.gpu_max_soft_body_contacts = 1024
+    if hasattr(physx, "gpu_max_particle_contacts"):
+        physx.gpu_max_particle_contacts = 1024
+
+
 def parse_env_cfg(
     task_name: str,
     device: str = "cuda:0",
@@ -434,6 +468,13 @@ def parse_env_cfg(
     if num_envs is not None:
         cfg.scene.num_envs = num_envs
         cfg.num_envs = num_envs
+
+    if (
+        os.environ.get("ROBOLAB_PHYSX_PROFILE") == "single-worker-v1"
+        and cfg.scene.num_envs == 1
+        and str(cfg.sim.device).startswith("cuda")
+    ):
+        apply_single_scene_physx(cfg.sim.physx)
 
     return cfg
 

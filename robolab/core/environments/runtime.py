@@ -11,17 +11,23 @@ termination checking.
 import json
 import logging
 import os
+from collections.abc import Sequence
+from copy import deepcopy
 
 import carb
 import gymnasium as gym
 import numpy as np
 import omni.usd
 from isaaclab.envs import ManagerBasedEnv, ManagerBasedEnvCfg, ManagerBasedRLEnv
+from isaaclab.managers import DatasetExportMode, RecorderManagerBaseCfg
+from isaaclab.sensors import ContactSensorCfg
 
 import robolab.constants
 from robolab.constants import get_output_dir
-from robolab.core.environments.config import parse_env_cfg
+from robolab.core.environments.config import apply_scaled_physx, parse_env_cfg
 from robolab.core.environments.env import RobolabEnv
+from robolab.core.environments.multi_task import build_multi_task_env_cfg
+from robolab.core.events.subtask_recorder import SubtaskCompletionRecorderCfg
 from robolab.core.events.utils import merge_events_cfg
 from robolab.core.task.instruction import primary_instruction, select_instruction_fields
 from robolab.core.utils.isaaclab_compat import env_cfg_to_recording_dict, prepare_env_cfg
@@ -32,6 +38,82 @@ logger = logging.getLogger(__name__)
 # carb value. "realtime" is IsaacLab's default; we leave it unset so behavior
 # is unchanged and only override the carb setting for the path tracer.
 _RENDERER_TO_RTX_MODE = {"realtime": "RaytracedLighting", "pathtracing": "PathTracing"}
+
+
+def _configure_policy_env(
+    cfg: ManagerBasedEnvCfg,
+    policy: str | None,
+    *,
+    render_on_visual_request: bool = False,
+    record_hdf5: bool = True,
+    slim_physx: bool = False,
+    drop_unused_sensors: bool = False,
+) -> ManagerBasedEnvCfg:
+    """Apply lossless policy-specific PhysX, sensor, recorder, and render optimizations."""
+    if not any(
+        (
+            render_on_visual_request,
+            not record_hdf5,
+            slim_physx,
+            drop_unused_sensors,
+        )
+    ):
+        return cfg
+
+    cfg = deepcopy(cfg)
+    if drop_unused_sensors:
+        if getattr(cfg.scene, "egocentric_mirrored_camera", None) is not None:
+            cfg.scene.egocentric_mirrored_camera = None
+            if hasattr(cfg.observations, "viewport_cam"):
+                cfg.observations.viewport_cam = None
+        if policy == "rlinf":
+            if getattr(cfg.scene, "frames", None) is not None:
+                cfg.scene.frames = None
+            proprio = getattr(cfg.observations, "proprio_obs", None)
+            if proprio is not None:
+                for unused in ("ee_pos", "ee_quat", "eef_pos", "eef_quat"):
+                    if hasattr(proprio, unused):
+                        setattr(proprio, unused, None)
+
+    if slim_physx and str(cfg.sim.device).startswith("cuda"):
+        physx = getattr(cfg.sim, "physx", None)
+        if physx is not None:
+            apply_scaled_physx(physx, int(cfg.scene.num_envs))
+
+    if not record_hdf5:
+        enable_subtask = (
+            robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING
+            and (
+                getattr(cfg, "subtasks", None) is not None
+                or any(sub is not None for sub in (getattr(cfg, "slot_subtasks", None) or ()))
+            )
+        )
+        if enable_subtask:
+            lean_rec = RecorderManagerBaseCfg(
+                dataset_export_mode=DatasetExportMode.EXPORT_NONE,
+                export_in_record_pre_reset=False,
+            )
+            lean_rec.record_subtask_completion = SubtaskCompletionRecorderCfg()
+            cfg.recorders = lean_rec
+        else:
+            cfg.recorders = None
+
+    if render_on_visual_request:
+        cfg.render_on_visual_request = True
+        cfg.scene.lazy_sensor_update = True
+        # ContactSensor history_length > 0 forces eager PhysX contact readbacks
+        # on every decimation substep even with lazy_sensor_update=True.
+        # RoboLab predicates only inspect current-step force_matrix_w.
+        for attr_name in vars(cfg.scene):
+            sensor_cfg = getattr(cfg.scene, attr_name, None)
+            if (
+                isinstance(sensor_cfg, ContactSensorCfg)
+                and sensor_cfg.history_length > 0
+                and not getattr(sensor_cfg, "track_air_time", False)
+            ):
+                sensor_cfg.history_length = 0
+
+    return cfg
 
 
 def _apply_render_settings(env_cfg: ManagerBasedEnvCfg, renderer: str, rendering_mode: str | None) -> None:
@@ -74,7 +156,7 @@ def check_scene_valid(env: ManagerBasedEnv) -> bool:
     return True
 
 
-def create_env(scene: str | ManagerBasedEnvCfg,
+def create_env(scene: str | Sequence[str] | ManagerBasedEnvCfg,
                device="cuda:0",
                seed=0,
                num_envs=1,
@@ -87,6 +169,12 @@ def create_env(scene: str | ManagerBasedEnvCfg,
                policy=None,
                renderer="realtime",
                rendering_mode=None,
+               render_on_visual_request=False,
+               record_hdf5=True,
+               slim_physx=False,
+               drop_unused_sensors=False,
+               slot_counts: Sequence[int] | None = None,
+               group_size: int = 1,
     ):
     """
     Creates and initializes a gym environment for the specified scene. Supported types: str, ManagerBasedEnvCfg.
@@ -148,6 +236,27 @@ def create_env(scene: str | ManagerBasedEnvCfg,
     """
     env = None
 
+    if isinstance(scene, Sequence) and not isinstance(scene, (str, bytes)):
+        task_list = [str(task) for task in scene]
+        if not task_list:
+            raise ValueError("Expected at least one task name in scene sequence, found empty sequence.")
+        if len(task_list) == 1 and slot_counts is None:
+            scene = task_list[0]
+        else:
+            scene = build_multi_task_env_cfg(
+                task_list,
+                device=device,
+                seed=seed,
+                num_envs=num_envs,
+                env_spacing=env_spacing,
+                use_fabric=use_fabric,
+                eye=eye,
+                lookat=lookat,
+                instruction_type=instruction_type,
+                slot_counts=slot_counts,
+                group_size=group_size,
+            )
+
     if isinstance(scene, str):
         # create a new stage
         omni.usd.get_context().new_stage()
@@ -167,6 +276,14 @@ def create_env(scene: str | ManagerBasedEnvCfg,
                 lookat=lookat,
             )
 
+            env_cfg = _configure_policy_env(
+                env_cfg,
+                policy,
+                render_on_visual_request=render_on_visual_request,
+                record_hdf5=record_hdf5,
+                slim_physx=slim_physx,
+                drop_unused_sensors=drop_unused_sensors,
+            )
             env_cfg._instruction_variants = env_cfg.instruction
             env_cfg.instruction = select_instruction_fields(env_cfg.instruction, instruction_type)
 
@@ -202,7 +319,14 @@ def create_env(scene: str | ManagerBasedEnvCfg,
         omni.usd.get_context().new_stage()
         # reset the rtx sensors carb setting to False
         carb.settings.get_settings().set_bool("/isaaclab/render/rtx_sensors", False)
-        env_cfg = scene
+        env_cfg = _configure_policy_env(
+            scene,
+            policy,
+            render_on_visual_request=render_on_visual_request,
+            record_hdf5=record_hdf5,
+            slim_physx=slim_physx,
+            drop_unused_sensors=drop_unused_sensors,
+        )
 
         env_cfg._instruction_variants = env_cfg.instruction
         env_cfg.instruction = select_instruction_fields(env_cfg.instruction, instruction_type)
@@ -241,7 +365,15 @@ def create_env(scene: str | ManagerBasedEnvCfg,
     env_cfg.renderer = renderer
 
     from robolab.core.utils.print_utils import print_env_info
-    env_name = scene if isinstance(scene, str) else env_cfg.__class__.__name__
+    env_name = (
+        scene
+        if isinstance(scene, str)
+        else (
+            f"MultiTask({', '.join(env_cfg._multi_task_names)})"
+            if getattr(env_cfg, "_multi_task_names", None)
+            else env_cfg.__class__.__name__
+        )
+    )
     _, display_instruction = primary_instruction(env_cfg.instruction)
     instruction_type_display = (
         "all" if instruction_type is None

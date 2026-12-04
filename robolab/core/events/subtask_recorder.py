@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import copy
+import functools
 from collections.abc import Sequence
 from typing import Any
 
@@ -13,6 +14,36 @@ import robolab.constants
 from robolab.core.task.event_tracker import EventTracker
 from robolab.core.task.status import get_status_name
 from robolab.core.task.subtask_state_machine import SubtaskStateMachine
+from robolab.core.utils.function_loader import func_as_str
+
+
+def _freeze_key_value(value: Any) -> Any:
+    """Convert nested lists/dicts into hashable tuples for conditional deduplication."""
+    if isinstance(value, list):
+        return ("__list__", tuple(_freeze_key_value(v) for v in value))
+    if isinstance(value, tuple):
+        return ("__tuple__", tuple(_freeze_key_value(v) for v in value))
+    if isinstance(value, dict):
+        return ("__dict__", tuple((k, _freeze_key_value(v)) for k, v in sorted(value.items())))
+    if isinstance(value, set):
+        return ("__set__", frozenset(_freeze_key_value(v) for v in value))
+    return value
+
+
+def _cond_cache_key(cond_func: Any) -> Any:
+    """Return a deduplication key for a subtask conditional callable."""
+    if isinstance(cond_func, functools.partial):
+        try:
+            key = (
+                cond_func.func,
+                _freeze_key_value(cond_func.args),
+                _freeze_key_value(cond_func.keywords or {}),
+            )
+            hash(key)
+            return key
+        except TypeError:
+            pass
+    return id(cond_func)
 
 
 class SubtaskCompletionRecorderTerm(RecorderTerm):
@@ -30,7 +61,36 @@ class SubtaskCompletionRecorderTerm(RecorderTerm):
             device = torch.device("cpu")
         self._device = device
 
-        if self.subtasks is None:
+        slot_subtasks = getattr(env.cfg, 'slot_subtasks', None)
+        slot_objects = getattr(env.cfg, 'slot_contact_object_lists', None)
+        if slot_subtasks is not None:
+            if len(slot_subtasks) != self._num_envs:
+                raise ValueError(
+                    f"Expected {self._num_envs} slot_subtasks entries, found {len(slot_subtasks)}."
+                )
+            if any(sub is not None for sub in slot_subtasks):
+                self.subtask_state_machines = [
+                    SubtaskStateMachine(
+                        env,
+                        env_id=eid,
+                        subtasks=slot_subtasks[eid],
+                        objects_in_scene=(
+                            slot_objects[eid]
+                            if slot_objects is not None
+                            else env.cfg.contact_object_list
+                        ),
+                    )
+                    if slot_subtasks[eid] is not None
+                    else None
+                    for eid in range(self._num_envs)
+                ]
+                self._event_tracker = EventTracker(
+                    num_envs=self._num_envs, device=device
+                )
+            else:
+                self.subtask_state_machines = []
+                self._event_tracker = None
+        elif self.subtasks is None:
             self.subtask_state_machines = []
             self._event_tracker = None
         else:
@@ -61,6 +121,7 @@ class SubtaskCompletionRecorderTerm(RecorderTerm):
         # Survives clear() (auto-flush) and is reset only on reset().
         self._events: list[list[dict]] = [[] for _ in range(self._num_envs)]
         self._prev_sm_state: list[tuple[int, str] | None] = [None] * self._num_envs
+        self._func_str_cache: dict[int, tuple[str, str]] = {}
 
     @property
     def subtask_state_machine(self) -> SubtaskStateMachine | None:
@@ -98,7 +159,7 @@ class SubtaskCompletionRecorderTerm(RecorderTerm):
         per_env_intended: list[set[str]] = []
         for eid in range(self._num_envs):
             sm = self.subtask_state_machines[eid]
-            if sm.conditionals_state_machine is not None:
+            if sm is not None and sm.conditionals_state_machine is not None:
                 per_env_intended.append(set(sm.conditionals_state_machine.subtask.group_names))
             else:
                 per_env_intended.append(set())
@@ -117,9 +178,63 @@ class SubtaskCompletionRecorderTerm(RecorderTerm):
         score_list = []
         any_info = False
 
+        # Batch GPU->CPU reads once per step instead of syncing inside the per-env loop.
+        effective_frozen_list = effective_frozen.tolist()
+        try:
+            ep_len_list = self._env.episode_length_buf.tolist()
+        except Exception:
+            ep_len_list = [-1] * self._num_envs
+        event_masks_cpu = [
+            (info_str, status_code, env_mask.tolist())
+            for info_str, status_code, env_mask in all_events
+        ]
+
+        # Precompute unique subtask conditionals once in batch on GPU across all active envs,
+        # deduplicating identical partial calls across tasks and syncing GPU->CPU once.
+        batch_cache: dict[int, tuple[list[bool], str, str]] = {}
+        if self._num_envs > 1:
+            unique_by_key: dict[Any, tuple[Any, list[int]]] = {}
+            for eid in range(self._num_envs):
+                if effective_frozen_list[eid]:
+                    continue
+                sm = self.subtask_state_machines[eid]
+                if sm is None or sm.conditionals_state_machine is None:
+                    continue
+                csm = sm.conditionals_state_machine
+                for cond_list in csm.subtask.conditions.values():
+                    for cond_func, _ in cond_list:
+                        fid = id(cond_func)
+                        key = _cond_cache_key(cond_func)
+                        entry = unique_by_key.get(key)
+                        if entry is None:
+                            unique_by_key[key] = (cond_func, [fid])
+                        elif fid not in entry[1]:
+                            entry[1].append(fid)
+            evaluated: list[tuple[list[int], torch.Tensor, tuple[str, str]]] = []
+            for cond_func, fids in unique_by_key.values():
+                try:
+                    res = cond_func(env=self._env, env_id=None)
+                except Exception:
+                    continue
+                if isinstance(res, torch.Tensor) and res.ndim == 1 and res.shape[0] == self._num_envs:
+                    fid0 = fids[0]
+                    strings = self._func_str_cache.get(fid0)
+                    if strings is None:
+                        fstr = func_as_str(cond_func)
+                        strings = (f"success: {fstr}.", f"failed: {fstr}.")
+                        self._func_str_cache[fid0] = strings
+                    evaluated.append((fids, res.bool(), strings))
+            if evaluated:
+                stacked = torch.stack([t for _, t, _ in evaluated], dim=0).tolist()
+                for (fids, _, strings), bool_row in zip(evaluated, stacked):
+                    entry_val = (bool_row, strings[0], strings[1])
+                    for fid in fids:
+                        batch_cache[fid] = entry_val
+
         for eid in range(self._num_envs):
-            if effective_frozen[eid]:
-                # Use last known values for previously-frozen envs
+            sm = self.subtask_state_machines[eid]
+            if effective_frozen_list[eid] or sm is None:
+                # Use last known values for previously-frozen envs or slots without subtasks
                 status_list.append(self.infos[eid]["status"])
                 completed_list.append(self.infos[eid]["completed"])
                 score_list.append(self.infos[eid]["score"])
@@ -128,12 +243,14 @@ class SubtaskCompletionRecorderTerm(RecorderTerm):
             # Filter events for this env: keep (info, status) where env_mask[eid] is True
             env_events = [
                 (info_str, status_code)
-                for info_str, status_code, env_mask in all_events
-                if env_mask[eid]
+                for info_str, status_code, env_mask_list in event_masks_cpu
+                if env_mask_list[eid]
             ]
 
-            sm = self.subtask_state_machines[eid]
-            done, info, status_code, all_status_codes = sm.step(env_events=env_events)
+            done, info, status_code, all_status_codes = sm.step(
+                env_events=env_events,
+                batch_cache=batch_cache if batch_cache else None,
+            )
 
             subtask_state = sm.get_subtask_state()
 
@@ -145,14 +262,11 @@ class SubtaskCompletionRecorderTerm(RecorderTerm):
 
             # Emit v2 events: tracker firings + SM transitions, all tagged with
             # this step's post-update score.
-            try:
-                step_idx = int(self._env.episode_length_buf[eid].item())
-            except Exception:
-                step_idx = -1
+            step_idx = int(ep_len_list[eid])
             current_score = float(subtask_state["score"])
 
-            for tracker_info, tracker_code, env_mask in all_events:
-                if env_mask[eid]:
+            for tracker_info, tracker_code, env_mask_list in event_masks_cpu:
+                if env_mask_list[eid]:
                     code_int = int(tracker_code)
                     self._events[eid].append({
                         "step": step_idx,
@@ -220,9 +334,13 @@ class SubtaskCompletionRecorderTerm(RecorderTerm):
             env_ids = list(range(self._num_envs))
 
         for eid in env_ids:
-            self.subtask_state_machines[eid].reset()
+            sm = self.subtask_state_machines[eid]
+            if sm is not None:
+                sm.reset()
             self._events[eid] = []
             self._prev_sm_state[eid] = None
+            self._last_error_infos[eid] = None
+            self._last_error_scores[eid] = 0.0
 
         if self._event_tracker is not None:
             self._event_tracker.reset_envs(list(env_ids))
@@ -242,6 +360,12 @@ class SubtaskCompletionRecorderTerm(RecorderTerm):
 
         for eid in range(self._num_envs):
             sm = self.subtask_state_machines[eid]
+            if sm is None:
+                self._final_infos[eid] = None
+                status_list.append(0)
+                completed_list.append(self.infos[eid]["completed"])
+                score_list.append(self.infos[eid]["score"])
+                continue
 
             if sm.is_complete() and self._last_error_infos[eid] is None:
                 self._final_infos[eid] = None

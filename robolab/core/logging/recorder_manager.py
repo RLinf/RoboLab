@@ -150,6 +150,7 @@ class RobolabRecorderManager(RecorderManager):
             self._step_count[env_id] = 0
 
         self._auto_flush_verbose: bool = False  # Print diagnostics on auto-flush
+        self._in_memory_only: bool = cfg.dataset_export_mode == DatasetExportMode.EXPORT_NONE
 
         self.initialized = True
 
@@ -183,8 +184,8 @@ class RobolabRecorderManager(RecorderManager):
 
         Called lazily on first write or explicitly by set_hdf5_file().
         """
-        cfg: RecorderManagerBaseCfg = self.cfg
-        if cfg.dataset_export_mode == DatasetExportMode.EXPORT_NONE:
+        cfg: RecorderManagerBaseCfg | None = getattr(self, "cfg", None)
+        if cfg is None or cfg.dataset_export_mode == DatasetExportMode.EXPORT_NONE:
             return
 
         if filename is None:
@@ -234,6 +235,8 @@ class RobolabRecorderManager(RecorderManager):
             episode_index: The episode index (demo_N) to use.
             env_ids: The environment ids. Defaults to None (all environments).
         """
+        if not hasattr(self, "_current_episode_index"):
+            return
         if env_ids is None:
             env_ids = list(range(self._env.num_envs))
         if isinstance(env_ids, torch.Tensor):
@@ -302,7 +305,7 @@ class RobolabRecorderManager(RecorderManager):
 
         See _active_env_ids for rationale.
         """
-        if len(self.active_terms) == 0:
+        if len(self.active_terms) == 0 or getattr(self, "_in_memory_only", False):
             return
 
         active = self._active_env_ids()
@@ -325,6 +328,11 @@ class RobolabRecorderManager(RecorderManager):
         Skips frozen envs; see _active_env_ids.
         """
         if len(self.active_terms) == 0:
+            return
+
+        if getattr(self, "_in_memory_only", False):
+            for term in self._terms.values():
+                term.record_post_step()
             return
 
         active = self._active_env_ids()
@@ -361,7 +369,7 @@ class RobolabRecorderManager(RecorderManager):
         True after termination). Without this filter, upstream record_pre_reset
         would re-record finalized envs, feeding the cross-run leak.
         """
-        if len(self.active_terms) == 0:
+        if len(self.active_terms) == 0 or getattr(self, "_in_memory_only", False):
             return
 
         if env_ids is None:
@@ -396,7 +404,7 @@ class RobolabRecorderManager(RecorderManager):
 
         See record_pre_reset for rationale.
         """
-        if len(self.active_terms) == 0:
+        if len(self.active_terms) == 0 or getattr(self, "_in_memory_only", False):
             return
 
         if env_ids is None:
@@ -504,8 +512,8 @@ class RobolabRecorderManager(RecorderManager):
             env_ids: The environment ids. Defaults to None, in which case
                 all environments are considered.
         """
-        # Do nothing if no active recorder terms are provided
-        if len(self.active_terms) == 0:
+        # Do nothing if no active recorder terms are provided or HDF5 export is disabled
+        if len(self.active_terms) == 0 or getattr(self, "_in_memory_only", False):
             return
 
         if env_ids is None:

@@ -10,6 +10,7 @@ with custom recorder manager support and eval-specific behavior:
 - Per-env recording export on termination
 """
 
+import builtins
 import logging
 
 import torch
@@ -34,6 +35,9 @@ class RobolabEnv(ManagerBasedRLEnv):
 
     def __init__(self, cfg, **kwargs):
         prepare_env_cfg(cfg)
+        self._render_on_visual_request = bool(getattr(cfg, "render_on_visual_request", False))
+        self._last_visual_step: int | None = None
+        self._hoist_decimation: bool | None = None
         super().__init__(cfg, **kwargs)
         self._frozen_envs = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._pre_step_frozen = self._frozen_envs.clone()  # snapshot before each step()
@@ -67,15 +71,163 @@ class RobolabEnv(ManagerBasedRLEnv):
 
         self.recorder_manager = RobolabRecorderManager(self.cfg.recorders, self)
 
-    def step(self, action):
-        """Step the environment. Zero out actions for frozen (terminated) envs."""
+    def step(self, action, *, render: bool | None = None, compute_obs: bool | None = None):
+        """Step the environment. Zero out actions for frozen (terminated) envs.
+
+        When ``render_on_visual_request`` is enabled (or ``render=False`` /
+        ``compute_obs=False`` is passed explicitly), intermediate substeps skip
+        RTX rendering and redundant image-observation readbacks while preserving
+        identical physics, terminations, rewards, and recorder state.
+        """
         self._has_stepped = True
         # Snapshot frozen state before step so recorder can detect newly-frozen envs
         self._pre_step_frozen = self._frozen_envs.clone()
         if self._frozen_envs.any():
             action = action.clone()
             action[self._frozen_envs] = 0.0
-        return super().step(action)
+
+        do_render = (not self._render_on_visual_request) if render is None else bool(render)
+        do_obs = (not self._render_on_visual_request) if compute_obs is None else bool(compute_obs)
+        if do_render and do_obs:
+            result = super().step(action)
+            self._last_visual_step = self._sim_step_counter
+            return result
+
+        # Fast path: identical ManagerBasedRLEnv.step() logic without unnecessary
+        # intermediate RTX renders or duplicate observation_manager.compute() calls.
+        self.action_manager.process_action(action.to(self.device))
+        has_recorders = self.recorder_manager is not None and len(self.recorder_manager.active_terms) > 0
+        if has_recorders:
+            self.recorder_manager.record_pre_step()
+
+        is_rendering = do_render and (self.sim.has_gui() or self.sim.has_rtx_sensors())
+        if not is_rendering and self._can_hoist_decimation():
+            self.action_manager.apply_action()
+            self.scene.write_data_to_sim()
+            physx_ctx = getattr(self.sim, "_physics_context", None)
+            physx_if = getattr(physx_ctx, "_physx_sim_interface", None)
+            use_direct_physx = (
+                physx_if is not None
+                and getattr(builtins, "ISAACLAB_CALLBACK_EXCEPTION", None) is None
+                and not getattr(self.sim, "_anim_recording_enabled", False)
+                and self.sim.is_playing()
+            )
+            if use_direct_physx:
+                dt = self.physics_dt
+                t_cur = self.sim.current_time
+                for _ in range(self.cfg.decimation):
+                    self._sim_step_counter += 1
+                    physx_if.simulate(dt, t_cur)
+                    physx_if.fetch_results()
+                if "cuda" in str(self.device):
+                    torch.cuda.set_device(self.device)
+            else:
+                for _ in range(self.cfg.decimation):
+                    self._sim_step_counter += 1
+                    self.sim.step(render=False)
+            self.scene.update(dt=self.step_dt)
+        else:
+            for _ in range(self.cfg.decimation):
+                self._sim_step_counter += 1
+                self.action_manager.apply_action()
+                self.scene.write_data_to_sim()
+                self.sim.step(render=False)
+                if is_rendering and self._sim_step_counter % self.cfg.sim.render_interval == 0:
+                    self.sim.render()
+                    self._last_visual_step = self._sim_step_counter
+                self.scene.update(dt=self.physics_dt)
+
+        self.episode_length_buf += 1
+        self.common_step_counter += 1
+        self.reset_buf = self.termination_manager.compute()
+        self.reset_terminated = self.termination_manager.terminated
+        self.reset_time_outs = self.termination_manager.time_outs
+        self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
+
+        if has_recorders:
+            if do_obs and getattr(self.cfg.recorders, "record_policy_observations", None) is not None:
+                self.obs_buf = self.observation_manager.compute()
+            self.recorder_manager.record_post_step()
+
+        reset_env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
+        if len(reset_env_ids) > 0:
+            if has_recorders:
+                self.recorder_manager.record_pre_reset(reset_env_ids)
+            self._reset_idx(reset_env_ids)
+            self.scene.write_data_to_sim()
+            self.sim.forward()
+            if do_render and self.sim.has_rtx_sensors() and self.cfg.rerender_on_reset:
+                self.sim.render()
+                self._last_visual_step = self._sim_step_counter
+            if has_recorders:
+                self.recorder_manager.record_post_reset(reset_env_ids)
+
+        self.command_manager.compute(dt=self.step_dt)
+        if "interval" in self.event_manager.available_modes:
+            self.event_manager.apply(mode="interval", dt=self.step_dt)
+        if do_obs:
+            self.obs_buf = self.observation_manager.compute(update_history=True)
+        return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
+
+    def _can_hoist_decimation(self) -> bool:
+        """Return True when action targets and scene buffers are invariant across decimation substeps."""
+        if self._hoist_decimation is not None:
+            return self._hoist_decimation
+        static_action_types = {
+            "JointPositionAction",
+            "BinaryJointPositionAction",
+            "BinaryJointPositionZeroToOneAction",
+        }
+        can_hoist = (
+            self.cfg.decimation > 1
+            and self.scene.cfg.lazy_sensor_update
+            and not self.scene.deformable_objects
+            and not self.scene.surface_grippers
+            and all(
+                type(term).__name__ in static_action_types
+                for term in self.action_manager._terms.values()
+            )
+            and all(
+                not art.has_external_wrench
+                and all(act.is_implicit_model for act in art.actuators.values())
+                for art in self.scene.articulations.values()
+            )
+            and all(
+                sensor.cfg.history_length == 0
+                and not sensor._is_visualizing
+                and not getattr(sensor.cfg, "track_air_time", False)
+                for sensor in self.scene.sensors.values()
+            )
+        )
+        self._hoist_decimation = can_hoist
+        return can_hoist
+
+    def render_visual_observation(self, *, compute_obs: bool = True):
+        """Refresh RTX cameras once for the current physics state and optionally compute obs."""
+        if self._last_visual_step != self._sim_step_counter:
+            self.sim.render()
+            self._last_visual_step = self._sim_step_counter
+        if compute_obs:
+            self.obs_buf = self.observation_manager.compute(update_history=True)
+            return self.obs_buf
+        return None
+
+    def reset(self, seed=None, env_ids=None, options=None, *, compute_obs: bool = True):
+        """Reset environments, optionally skipping discarded obs/render work on pre-resets."""
+        if compute_obs:
+            return super().reset(seed=seed, env_ids=env_ids, options=options)
+        if env_ids is None:
+            env_ids = torch.arange(self.num_envs, dtype=torch.int64, device=self.device)
+        if self.recorder_manager is not None:
+            self.recorder_manager.record_pre_reset(env_ids)
+        if seed is not None:
+            self.seed(seed)
+        self._reset_idx(env_ids)
+        self.scene.write_data_to_sim()
+        self.sim.forward()
+        if self.recorder_manager is not None:
+            self.recorder_manager.record_post_reset(env_ids)
+        return self.obs_buf, self.extras
 
     def _reset_idx(self, env_ids):
         """Override to freeze terminated envs instead of resetting them.
@@ -87,6 +239,7 @@ class RobolabEnv(ManagerBasedRLEnv):
         3. Export its recording data
         4. Skip the actual reset (env holds its final state)
         """
+        self._last_visual_step = None
         if not self._has_stepped:
             # Initial reset — let all envs reset normally
             super()._reset_idx(env_ids)

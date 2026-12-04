@@ -76,6 +76,7 @@ class ConditionalsStateMachine:
 
         # Per-step condition cache to avoid duplicate evaluations
         self._condition_cache: dict[int, tuple[bool, str]] = {}
+        self._batch_cache: dict[int, tuple[list[bool], str, str]] | None = None
 
         # Initialize score tracking
         self._initialize_tracker()
@@ -128,6 +129,15 @@ class ConditionalsStateMachine:
         if cached is not None:
             result, info = cached
             return result, info
+
+        if self._batch_cache is not None:
+            batched = self._batch_cache.get(cache_key)
+            if batched is not None:
+                vals, succ_info, fail_info = batched
+                result = vals[self.env_id]
+                info = succ_info if result else fail_info
+                self._condition_cache[cache_key] = (result, info)
+                return result, info
 
         # Add environment parameters and evaluate
         params_with_env = {'env': self.env, 'env_id': self.env_id}
@@ -228,13 +238,19 @@ class ConditionalsStateMachine:
 
         return current_idx, f"Condition {current_idx} status unchanged", False, []
 
-    def step(self, env_events: list[tuple[str, StatusCode]] | None = None) -> tuple[bool, str, StatusCode, list[tuple[str, StatusCode]]]:
+    def step(
+        self,
+        env_events: list[tuple[str, StatusCode]] | None = None,
+        batch_cache: dict[int, tuple[list[bool], str, str]] | None = None,
+    ) -> tuple[bool, str, StatusCode, list[tuple[str, StatusCode]]]:
         """
         Step all objects and return their status.
 
         Args:
             env_events: Pre-computed events for this env from the shared EventTracker.
                        If provided, these are appended to all_status_codes.
+            batch_cache: Optional per-step precomputed batched condition results keyed
+                         by ``id(conditional_func)``.
 
         Returns:
             Tuple of (done, info, status_code, all_status_codes)
@@ -245,6 +261,7 @@ class ConditionalsStateMachine:
         """
         # Clear per-step condition cache to ensure fresh evaluations
         self._condition_cache.clear()
+        self._batch_cache = batch_cache
 
         # Process each object independently
         info = ""
